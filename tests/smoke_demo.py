@@ -90,6 +90,57 @@ def main():
     for cab in c.get("/api/cabinets").json():
         print(cab)
 
+    # ---------- 场景四：全馆分批同步（预算 + 轮转 + 失败跳过重试） ----------
+    step("11. 三个柜各排一条新展签指令，预算 2 分批同步")
+    c.post("/sim/sync-all/reset-cursor")
+    for cab, item in (("CAB-001", "ITEM-BATCH-101"),
+                      ("CAB-002", "ITEM-BATCH-102"),
+                      ("CAB-003", "ITEM-BATCH-103")):
+        j = c.post("/api/jobs", json={"cabinet_no": cab, "new_item_no": item}).json()
+        c.post(f"/sim/devices/{cab}/sync")  # 清屏
+        c.post(f"/api/jobs/{j['job_id']}/register",
+               json={"job_id": j["job_id"], "physical_item_no": item})  # 新签排队
+    b = c.post("/sim/sync-all", params={"budget": 2}).json()
+    print("attempts_used:", b["attempts_used"], "| applied:", b["commands_applied"],
+          "| next:", b["next_cabinet_no"])
+    print("各柜:", [(x["cabinet_no"], [a["command"] for a in x["applied"]],
+                     x["pending_remaining"]) for x in b["cabinets"]])
+    assert b["attempts_used"] <= 2 and b["commands_applied"] <= 2
+
+    step("12. 下一批接着轮，预算 1")
+    b = c.post("/sim/sync-all", params={"budget": 1}).json()
+    print("applied:", b["commands_applied"], "| next:", b["next_cabinet_no"])
+    assert b["attempts_used"] == 1
+
+    step("13. 故障注入：失败占预算、该柜本批跳过、剩余预算处理其他柜、回滚后重试成功")
+    j = c.post("/api/jobs", json={"cabinet_no": "CAB-001",
+                                  "new_item_no": "ITEM-RETRY-201"}).json()
+    c.post("/sim/devices/CAB-001/sync")
+    c.post(f"/api/jobs/{j['job_id']}/register",
+           json={"job_id": j["job_id"], "physical_item_no": "ITEM-RETRY-201"})
+    # 再给 CAB-002 排一条新签，用于验证失败柜占预算后剩余预算仍能处理别的柜
+    c.post("/sim/sync-all/reset-cursor")
+    j2 = c.post("/api/jobs", json={"cabinet_no": "CAB-002",
+                                   "new_item_no": "ITEM-OTHER-202"}).json()
+    c.post("/sim/devices/CAB-002/sync")
+    c.post(f"/api/jobs/{j2['job_id']}/register",
+           json={"job_id": j2["job_id"], "physical_item_no": "ITEM-OTHER-202"})
+    c.post("/sim/devices/CAB-001/inject-failures", json={"count": 1})
+    before = c.get("/sim/devices/CAB-001").json()
+    b = c.post("/sim/sync-all", params={"budget": 2}).json()
+    print("attempts_used:", b["attempts_used"], "| applied:", b["commands_applied"],
+          "| failures:", [(f["cabinet_no"], f["command"], f["state_restored"])
+                          for f in b["failures"]])
+    after = c.get("/sim/devices/CAB-001").json()
+    print("回滚后:", (after["sim_display"], after["pending_commands"]),
+          "| 工单:", c.get(f"/api/jobs/{j['job_id']}").json()["status"])
+    assert b["attempts_used"] == 2  # 失败 1 次 + 另一柜成功 1 次
+    assert b["commands_applied"] == 1
+    assert after["sim_display"] == before["sim_display"]
+    assert after["pending_commands"] == 1
+    c.post("/sim/devices/CAB-001/sync")
+    print("重试后工单:", c.get(f"/api/jobs/{j['job_id']}").json()["status"])
+
     assert c.get(f"/api/jobs/{jid}").json()["status"] == "OPEN"
     assert c.get(f"/api/jobs/{j3}").json()["status"] == "OPEN"
     print("\nSMOKE OK")

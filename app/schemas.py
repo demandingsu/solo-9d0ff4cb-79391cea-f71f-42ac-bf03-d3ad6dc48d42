@@ -57,6 +57,11 @@ class DeviceOut(BaseModel):
     server_display: str | None
     pending_commands: int
     held_receipts: int
+    pending_failures: int = 0
+
+
+class FaultRequest(BaseModel):
+    count: int = Field(..., ge=1, examples=[1], description="接下来多少次指令执行会失败")
 
 
 class HeldReceiptOut(BaseModel):
@@ -67,3 +72,50 @@ class HeldReceiptOut(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class CommandExecutionOut(BaseModel):
+    command_id: int
+    generation: int
+    command: str
+    display: str
+    receipt: dict
+
+
+class CommandFailureOut(BaseModel):
+    cabinet_no: str
+    command_id: int
+    generation: int
+    command: str
+    error: str
+    retry_pending: bool
+    state_restored: bool
+
+
+class SyncResultOut(BaseModel):
+    cabinet_no: str
+    online: bool
+    applied: list[CommandExecutionOut]
+    failed: list[CommandFailureOut]
+    attempts: int
+    pending_remaining: int
+    note: str | None = None
+
+
+class SyncAllCabinetOut(BaseModel):
+    cabinet_no: str
+    online: bool
+    attempts: int
+    applied: list[CommandExecutionOut]
+    failed: list[CommandFailureOut]
+    pending_remaining: int
+    skipped: bool
+
+
+class SyncAllOut(BaseModel):
+    budget: int | None
+    attempts_used: int
+    commands_applied: int
+    cabinets: list[SyncAllCabinetOut]
+    failures: list[CommandFailureOut]
+    next_cabinet_no: str | None

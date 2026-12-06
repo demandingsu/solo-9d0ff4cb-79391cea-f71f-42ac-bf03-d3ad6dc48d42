@@ -145,8 +145,19 @@ def abort_job(db: Session, job_id: str) -> Job:
     return job
 
 
-def ingest_report(db: Session, cabinet_no: str, generation: int, displayed_item: str | None) -> dict:
-    """接收电子纸回报（设备主动上报或模拟器补送），按代号对账。"""
+def ingest_report(
+    db: Session,
+    cabinet_no: str,
+    generation: int,
+    displayed_item: str | None,
+    *,
+    commit: bool = True,
+) -> dict:
+    """接收电子纸回报（设备主动上报或模拟器补送），按代号对账。
+
+    ``commit=False`` 供模拟器在“写屏 + 回执 + 出队”同一事务里调用，由调用方
+    统一提交或回滚；其余调用保持原有“立即提交”的行为。
+    """
     device = db.get(Device, cabinet_no)
     if device is None:
         device = Device(cabinet_no=cabinet_no, generation=0)
@@ -160,7 +171,8 @@ def ingest_report(db: Session, cabinet_no: str, generation: int, displayed_item:
     result = {"advanced": False, "stale": False, "status": job.status if job else None}
 
     if job is None:
-        db.commit()
+        if commit:
+            db.commit()
         result["detail"] = "当前无进行中工单，仅更新设备最后回报"
         return result
 
@@ -173,12 +185,14 @@ def ingest_report(db: Session, cabinet_no: str, generation: int, displayed_item:
             f"收到旧代号 gen={generation} 回报（当前期望 gen={job.device_generation}），忽略不推进",
         )
         result["stale"] = True
-        db.commit()
+        if commit:
+            db.commit()
         return result
 
     if generation > job.device_generation:
         _log(db, job, "UNKNOWN_REPORT", f"收到未知代号 gen={generation}，忽略")
-        db.commit()
+        if commit:
+            db.commit()
         return result
 
     # 代号与当前工单一致，按所处步骤核对读回内容
@@ -201,8 +215,9 @@ def ingest_report(db: Session, cabinet_no: str, generation: int, displayed_item:
         else:
             _log(db, job, "CONFLICT", f"新展签读回 {displayed_item!r}，应为 {job.new_item_no!r}，暂不开放")
 
-    db.commit()
-    db.refresh(job)
+    if commit:
+        db.commit()
+        db.refresh(job)
     result["status"] = job.status
     return result
 

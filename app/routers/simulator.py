@@ -1,12 +1,18 @@
-"""电子纸标签模拟器 API：断线、丢回执、迟到补发。"""
-from fastapi import APIRouter, Depends, HTTPException
+"""电子纸标签模拟器 API：断线、丢回执、迟到补发、全馆分批同步。"""
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..models import Cabinet, SimDevice, SimHeldReceipt
-from ..schemas import DeviceOut, HeldReceiptOut
+from ..models import Cabinet, SimDevice, SimHeldReceipt, SimSyncState
+from ..schemas import (
+    DeviceOut,
+    FaultRequest,
+    HeldReceiptOut,
+    SyncAllOut,
+    SyncResultOut,
+)
 from ..services import simulator
 
 router = APIRouter(prefix="/sim", tags=["电子纸模拟器"])
@@ -27,6 +33,9 @@ def _must_exist(db: Session, cabinet_no: str) -> None:
 
 @router.get("/devices", response_model=list[DeviceOut], summary="全部模拟设备状态")
 def list_devices(db: Session = Depends(get_session)):
+    for cabinet_no in db.execute(select(Cabinet.cabinet_no)).scalars():
+        simulator.ensure_sim_device(db, cabinet_no)
+    db.commit()
     sims = list(db.execute(select(SimDevice).order_by(SimDevice.cabinet_no)).scalars())
     return [simulator.device_view(db, s.cabinet_no) for s in sims]
 
@@ -58,11 +67,15 @@ def set_drop(cabinet_no: str, body: DropBody, db: Session = Depends(get_session)
     return simulator.device_view(db, cabinet_no)
 
 
-@router.post("/devices/{cabinet_no}/sync",
-             summary="设备联网同步：拉取排队指令、逐条执行并回报（离线则拒绝）")
-def sync_device(cabinet_no: str, db: Session = Depends(get_session)):
+@router.post("/devices/{cabinet_no}/sync", response_model=SyncResultOut,
+             summary="设备联网同步：拉取排队指令、逐条执行并回报（离线则拒绝；可选预算）")
+def sync_device(
+    cabinet_no: str,
+    budget: int | None = Query(None, ge=1, description="本次最多执行/取出多少条指令；缺省不限"),
+    db: Session = Depends(get_session),
+):
     _must_exist(db, cabinet_no)
-    return simulator.sync(db, cabinet_no)
+    return simulator.sync(db, cabinet_no, budget=budget)
 
 
 @router.post("/devices/{cabinet_no}/report-current",
@@ -72,9 +85,22 @@ def report_current(cabinet_no: str, db: Session = Depends(get_session)):
     return simulator.report_current(db, cabinet_no)
 
 
-@router.post("/sync-all", summary="一键同步所有在线设备（演示用）")
-def sync_all(db: Session = Depends(get_session)):
-    return simulator.apply_all_online(db)
+@router.post("/sync-all", response_model=SyncAllOut,
+             summary="全馆分批同步：在线且有待办的柜轮流处理，可选正整数预算")
+def sync_all(
+    budget: int | None = Query(None, ge=1, description="本次最多执行/取出多少条指令（失败尝试也计数）；缺省不限"),
+    db: Session = Depends(get_session),
+):
+    return simulator.apply_all_online(db, budget=budget)
+
+
+@router.post("/sync-all/reset-cursor", summary="重置全馆同步的轮转游标（下一次从头开始轮）")
+def reset_cursor(db: Session = Depends(get_session)):
+    state = db.get(SimSyncState, 1)
+    if state is not None:
+        state.last_cabinet_no = None
+        db.commit()
+    return {"next_cabinet_no": None}
 
 
 @router.get("/devices/{cabinet_no}/held", response_model=list[HeldReceiptOut],
@@ -103,3 +129,12 @@ def discard_held(cabinet_no: str, db: Session = Depends(get_session)):
     _must_exist(db, cabinet_no)
     n = simulator.discard_held(db, cabinet_no)
     return {"cabinet_no": cabinet_no, "discarded": n}
+
+
+@router.post("/devices/{cabinet_no}/inject-failures", response_model=DeviceOut,
+             summary="故障注入：接下来 N 次指令执行失败并整体回滚，指令留待重试")
+def inject_failures(cabinet_no: str, body: FaultRequest, db: Session = Depends(get_session)):
+    _must_exist(db, cabinet_no)
+    simulator.ensure_sim_device(db, cabinet_no)
+    simulator.inject_faults(db, cabinet_no, body.count)
+    return simulator.device_view(db, cabinet_no)

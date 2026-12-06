@@ -53,10 +53,30 @@ PUBLISHING ──读回展品号与登记号一致──▶ OPEN（终态：展�
 | --- | --- | --- |
 | POST | `/sim/devices/{柜号}/online` | `{"online": false}` 断线 / `true` 恢复 |
 | POST | `/sim/devices/{柜号}/drop-receipts` | 开关丢回执（指令照执行、屏幕照更新，回报截留） |
-| POST | `/sim/devices/{柜号}/sync` | 设备联网同步：拉取排队指令逐条执行并回报；离线则拒绝 |
-| POST | `/sim/sync-all` | 一键同步所有在线设备 |
+| POST | `/sim/devices/{柜号}/sync` | 设备联网同步：拉取排队指令逐条执行并回报；离线则拒绝；可选 `?budget=` |
+| POST | `/sim/sync-all` | 全馆分批同步，可选 `?budget=` 正整数预算（见下） |
+| POST | `/sim/sync-all/reset-cursor` | 重置分批轮转游标，让下一次从第一个柜开始 |
+| POST | `/sim/devices/{柜号}/inject-failures` | 故障注入：接下来 N 次指令执行失败并整体回滚（演示失败占预算/跳过/重试） |
 | GET/POST | `/sim/devices/{柜号}/held`、`/deliver-receipts`、`/discard-held` | 查看/补发/丢弃截留回执（补发即制造迟到旧回报） |
 | POST | `/sim/devices/{柜号}/report-current` | 设备按当前屏幕重发回报（恢复后重发场景） |
+
+## 全馆分批同步 `/sim/sync-all?budget=N`
+
+多个展柜同时恢复联网时，值班员可以按预算分批同步：
+
+- `budget` 可选，缺省不限；必须为**正整数**，`0`/负数返回 422。
+- 单次调用**执行尝试次数**与**取出指令数**都以预算为上限；失败的尝试同样占 1 次预算。
+- 只在“在线且有待办指令”的柜之间轮流处理；每轮每柜至多一条，同一柜严格按原指令顺序刷屏。
+- 下一批从上一批最后处理到的那只柜之后接着轮（游标落在 `sim_sync_state`，
+  `/sim/sync-all/reset-cursor` 可重置）。
+- 每条指令的**写屏 + 回执入账或截留 + 指令出队**在同一事务里提交；失败时整体回滚，
+  该指令保持 pending、屏面与工单回到尝试前状态。
+- 某柜失败后本批跳过该柜，剩余预算继续给其他柜；失败项在顶层 `failures` 与
+  对应柜的 `failed` 里返回。
+- `/sim/sync-all` 与 `/sim/devices/{柜号}/sync` 互斥（同一进程内串行），
+  出队再带 `status=pending` 原子条件，保证同一条指令只执行一次。
+- 响应含 `attempts_used`、`commands_applied`、所有**在线**柜的 `applied/failed/attempts/pending_remaining`
+  （没待办的柜返回空结果，离线柜不列出）、顶层 `failures` 与 `next_cabinet_no`。
 
 ## /docs 演示脚本（建议顺序）
 
@@ -69,11 +89,17 @@ PUBLISHING ──读回展品号与登记号一致──▶ OPEN（终态：展�
 7. 迟到回报演示：先 `drop-receipts:true` 再对 CAB-003 发起换展并 sync（回报截留），
    `deliver-receipts` 补发推进到 CLEARED；register 后调 `report-current`
    （旧代号重发）→ 返回 `stale:true`、状态不变、流水出现 STALE_REPORT；最后 sync 才 OPEN
+8. 分批全馆同步演示：
+   - 三个柜都排上待办指令（各发起换展、`sync` 清屏、`register` 让新签入队）；
+   - `POST /sim/sync-all?budget=2` → 只处理两只柜，`next_cabinet_no` 指出下一批起点；
+   - 再 `POST /sim/sync-all?budget=1` → 接着轮到最后一只柜；
+   - 给某柜 `inject-failures` `{"count":1}`，再 `POST /sim/sync-all?budget=3`：
+     该柜失败占 1 次预算、`skipped:true`，其余柜用剩余预算处理；失败柜再单柜 `sync` 即重试成功。
 
 ## 测试
 
 ```bash
 pip install -r requirements.txt
-pytest -q                      # 5 组关键功能单测（TestClient + 临时 SQLite）
-python tests/smoke_demo.py     # 对运行中的服务做 HTTP 端到端冒烟
+pytest -q                      # 16 组单测：状态机/断线/丢回执/分批预算轮转/失败回滚/并发去重
+python tests/smoke_demo.py     # 对运行中的服务做 HTTP 端到端冒烟（含分批同步）
 ```

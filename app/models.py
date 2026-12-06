@@ -112,3 +112,26 @@ class SimHeldReceipt(Base):
     generation: Mapped[int] = mapped_column(Integer, nullable=False)
     displayed_item: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SimSyncState(Base):
+    """全馆同步的轮转游标：记下上一批最后处理到哪个柜，下一批从它之后接着轮。
+
+    单独建表而不是给 sim_devices 加列，这样已存在的演示库无需迁移。
+    """
+
+    __tablename__ = "sim_sync_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    last_cabinet_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class SimFault(Base):
+    """故障注入：接下来的 N 次指令执行会故意失败并整体回滚，用于验证重试/跳过。"""
+
+    __tablename__ = "sim_faults"
+
+    cabinet_no: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pending_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
