@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    container_name: cabinet-swap-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - museum-data:/data
+    environment:
+      DB_PATH: /data/museum.db
+    restart: unless-stopped
+
+volumes:
+  museum-data:
